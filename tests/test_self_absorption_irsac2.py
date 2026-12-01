@@ -5,6 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tests import _synthetic_data as S  # noqa: E402
@@ -18,8 +19,10 @@ except ImportError:
 from pylibs.core.self_absorption_irsac2 import (SALine, StarkRef, assess, choose_reference, chosen_sac, irsac_species,  # noqa: E402
                                          same_level_test, slope_check, stark_assessment, tau_proxy)
 from pylibs.core.dev_adapters import self_absorption_lines  # noqa: E402
-from pylibs.gui.sa_dialog import DEFAULT_MODE, MODES, mode_id  # noqa: E402
-from pyLIBS import AppOptions, TemplateLine  # noqa: E402
+from pylibs.core.cflibs_uncertainty import MCResult  # noqa: E402
+from pylibs.gui.sa_dialog import DEFAULT_MODE, MODES, SelfAbsorptionWindow, mode_id  # noqa: E402
+from pylibs.io.report_full import _sec_mc  # noqa: E402
+from pyLIBS import AppOptions, TemplateLine, invalidate_cflibs_results  # noqa: E402
 
 
 def absorbed(tau0):
@@ -103,6 +106,32 @@ class TestIRSAC(unittest.TestCase):
     def test_no_correction_for_thin_lines(self):
         res = irsac_species(self.lines(noise=0.01, seed=2), 0.9, 0.0, 0.05)
         self.assertTrue(all(v["irsac_sac"] == 1.0 for v in res.values()))
+
+
+class TestRemoveSA(unittest.TestCase):
+    def test_discards_monte_carlo_before_recompute_at_same_kt_ne(self):
+        kt, ne = 0.9, 1e17
+        app = SimpleNamespace(
+            apply_sac_correction=True,
+            last_self_absorption={"applied": 1},
+            last_self_absorption_result={"algorithm": "IRSAC2", "applied": True, "enabled_lines": 1},
+            last_cflibs_uncertainty=MCResult({}, {}, {}, n_draws=100, params={"kt": kt, "ne": ne}),
+            winfo_children=lambda: [],
+        )
+        app.invalidate_cflibs_results = invalidate_cflibs_results.__get__(app)
+        owner = SimpleNamespace(master_app=app, last_kt=kt, last_ne=ne)
+        self.assertIn("mc_parameters", [block[1] for block in _sec_mc(owner).blocks if block[0] == "table"])
+
+        def recompute():
+            self.assertFalse(app.apply_sac_correction)
+            self.assertIsNone(app.last_cflibs_uncertainty)
+
+        dialog = SimpleNamespace(master_app=app, _recompute_windows=Mock(side_effect=recompute), status_var=Mock())
+        SelfAbsorptionWindow.remove(dialog)
+
+        dialog._recompute_windows.assert_called_once_with()
+        self.assertEqual((owner.last_kt, owner.last_ne), (kt, ne))
+        self.assertEqual([block[0] for block in _sec_mc(owner).blocks], ["note"])
 
 
 class TestIRSACAdapter(unittest.TestCase):
