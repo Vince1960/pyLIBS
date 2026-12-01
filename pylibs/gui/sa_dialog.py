@@ -358,6 +358,10 @@ class SelfAbsorptionWindow(tk.Toplevel):
         if isinstance(getattr(app, "last_self_absorption_result", None), dict) and app.last_self_absorption_result.get("algorithm") == "IRSAC2":
             app.last_self_absorption_result["applied"] = False
             app.last_self_absorption_result["enabled_lines"] = 0
+        try:
+            app.invalidate_cflibs_results()
+        except Exception:
+            pass
         self._recompute_windows()
         self.status_var.set("SAC removed")
 
