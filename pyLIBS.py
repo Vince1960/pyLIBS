@@ -2624,7 +2624,11 @@ class LineIdentificationWindow(tk.Toplevel):
                 # this dialog's search wavelength current when using the same
                 # assignment routine as plot-driven identification.
                 self.master_app.current_identification_wavelength = float(wavelength)
-            self.master_app.assign_atomic_line_to_nearest_template(self.results[int(item)])
+            self.master_app.assign_atomic_line_to_nearest_template(
+                self.results[int(item)]
+            )
+            if _refresh_main_spectrum_plot(self.master_app):
+                minimize_to_main(self, self.master_app)
 
 
 class ElementLocatorWindow(tk.Toplevel):
@@ -2786,7 +2790,7 @@ class TraceLinesWindow(tk.Toplevel):
     """
     columns = ("wavelen", "specie", "ion", "inte", "ei", "ek", "gi", "gk", "aki", "acc")
     SOURCE_LIBRARY = "Main analytical list"
-    SOURCE_DATABASE = "Complete element database"
+    SOURCE_DATABASE = "Main database"
 
     def __init__(self, master):
         super().__init__(master)
@@ -2803,7 +2807,7 @@ class TraceLinesWindow(tk.Toplevel):
         ttk.Label(top, text="Line source").grid(
             row=0, column=2, sticky="w", padx=(8, 2)
         )
-        self.source_var = tk.StringVar(value=self.SOURCE_LIBRARY)
+        self.source_var = tk.StringVar(value=self.SOURCE_DATABASE)
         source_box = ttk.Combobox(
             top,
             textvariable=self.source_var,
@@ -2826,9 +2830,11 @@ class TraceLinesWindow(tk.Toplevel):
             self,
             "Trace Lines",
             (
-                "Choose 'Main analytical list' to use only the persistent curated list, or 'Complete element "
-                "database' to use every transition stored for that element across all acquired detector windows.\n\n"
-                "By default, either source is restricted to transitions for which a real measured local maximum is found. "
+                "Choose 'Main analytical list' to use only the persistent curated list, or 'Main database' to search "
+                "transitions for that element in the currently visible wavelength range. The database search ranks "
+                "theoretical line intensities and applies the maximum separately to each selected ion stage.\n\n"
+                "'Only lines with a measured peak' optionally restricts either source to transitions for which a real "
+                "measured local maximum is found. "
                 "Peak significance is evaluated against the noise of the complete detector window; untouched rows "
                 "preloaded from the analytical list are not treated as observations. When several theoretical lines "
                 "match the same maximum, the strongest database transition is retained. "
@@ -2842,7 +2848,7 @@ class TraceLinesWindow(tk.Toplevel):
                 "state, then restores a clean copy of the persistent main line library."
             ),
         ).grid(row=0, column=13, padx=(8, 3))
-        self.selected_only_var = tk.BooleanVar(value=True)
+        self.selected_only_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             top,
             text="Only lines with a measured peak",
@@ -2931,9 +2937,9 @@ class TraceLinesWindow(tk.Toplevel):
             1, safe_int(self.max_lines_var.get(), 5)
         )
         if source == self.SOURCE_DATABASE:
-            search_intervals = acquired_wavelength_intervals(self.master_app)
-            if not search_intervals:
-                search_intervals = [tuple(sorted((lo, hi)))]
+            search_intervals = _visible_database_search_intervals(
+                (lo, hi), acquired_wavelength_intervals(self.master_app)
+            )
         else:
             search_intervals = [tuple(sorted((lo, hi)))]
         selected_wavelengths = selected_observed_peak_wavelengths(
@@ -3104,11 +3110,18 @@ class TraceLinesWindow(tk.Toplevel):
                     ),
                     reverse=True,
                 )
-                lines = lines[:max_automatic_lines]
-                peak_matches = {
-                    id(line): peak_matches[id(line)]
-                    for line in lines
-                }
+            elif source == self.SOURCE_DATABASE:
+                # The complete database path can return many transitions when
+                # measured-peak filtering is disabled. Keep its strongest
+                # candidates first so the same GUI limit has useful ranking.
+                lines.sort(
+                    key=lambda line: (
+                        max(0.0, safe_float(getattr(line, "inte", 0.0), 0.0)),
+                        max(0.0, safe_float(getattr(line, "aki", 0.0), 0.0))
+                        * max(1, safe_int(getattr(line, "gk", 0), 0)),
+                    ),
+                    reverse=True,
+                )
             # Enrich each traced line with complete transition data when available.
             enriched = []
             enriched_peak_matches = {}
@@ -3131,11 +3144,20 @@ class TraceLinesWindow(tk.Toplevel):
                 for line in enriched
                 if wavelength_is_acquired(self.master_app, line.wavelen)
             ]
+            # Apply the user limit only after matching, ranking, enrichment,
+            # and acquired-window filtering so out-of-window lines cannot
+            # consume a result slot.
             peak_matches = {
                 id(line): enriched_peak_matches[id(line)]
                 for line in lines
                 if id(line) in enriched_peak_matches
             }
+            lines, peak_matches = _limit_trace_results(
+                lines,
+                peak_matches,
+                max_automatic_lines,
+                ions=None if mode == "All" else ions,
+            )
         except Exception as e:
             _showerror(self, "Trace Lines", str(e))
             return
@@ -3174,6 +3196,7 @@ class TraceLinesWindow(tk.Toplevel):
         self.refresh()
         self.master_app.redraw(preserve_view=True)
         self.master_app.restore_plot_view(view_xlim, view_ylim)
+        plot_refreshed = _refresh_main_spectrum_plot(self.master_app)
         unit_label = self.master_app.current_wavelength_unit_label()
         if selected_only:
             measured_count = len(
@@ -3214,6 +3237,8 @@ class TraceLinesWindow(tk.Toplevel):
                 f"total traced lines: {len(existing)}."
             )
         self.master_app.status(self.info_var.get())
+        if lines and plot_refreshed:
+            minimize_to_main(self, self.master_app)
 
     def assign(self):
         n = self.master_app.assign_traced_lines(
@@ -3292,6 +3317,52 @@ class TraceLinesWindow(tk.Toplevel):
             f"main library restored with {library_count} clean line(s)."
         )
         self.master_app.status(self.info_var.get())
+
+
+def _visible_database_search_intervals(view_xlim, acquired_intervals):
+    """Clip acquired detector windows to the currently visible plot range."""
+    visible_low, visible_high = sorted(map(float, view_xlim))
+    clipped = [
+        (max(visible_low, low), min(visible_high, high))
+        for low, high in acquired_intervals
+        if max(visible_low, low) <= min(visible_high, high)
+    ]
+    return clipped or [(visible_low, visible_high)]
+
+
+def _refresh_main_spectrum_plot(app):
+    """Complete pending plot drawing before returning focus to the main window."""
+    canvas = getattr(app, "canvas", None)
+    if not getattr(app, "ax", None) or canvas is None:
+        return False
+    try:
+        canvas.draw()
+        app.update_idletasks()
+    except Exception:
+        return False
+    return True
+
+
+def _limit_trace_results(lines, peak_matches, maximum, ions=None):
+    """Cap ranked candidates per ion stage and retain their peak matches."""
+    cap = max(1, safe_int(maximum, 5))
+    allowed_ions = None if ions is None else {safe_int(ion, 0) for ion in ions}
+    counts = {}
+    limited = []
+    for line in lines:
+        ion = safe_int(getattr(line, "ion", 0), 0)
+        if allowed_ions is not None and ion not in allowed_ions:
+            continue
+        if counts.get(ion, 0) >= cap:
+            continue
+        limited.append(line)
+        counts[ion] = counts.get(ion, 0) + 1
+    retained_matches = {
+        id(line): peak_matches[id(line)]
+        for line in limited
+        if id(line) in peak_matches
+    }
+    return limited, retained_matches
 
 
 def trace_lines_from_analytical_library(
@@ -3879,26 +3950,13 @@ class BatchStatisticsWindow(tk.Toplevel):
         self.listbox.delete(0,"end")
 
     def _ask_multifit_save_path(self):
-        try:
-            self.lift()
-            self.focus_force()
-            self.attributes("-topmost", True)
-        except Exception:
-            pass
-        try:
-            fn = filedialog.asksaveasfilename(
-                parent=self,
-                title="Save MultiFit Results",
-                initialdir=remembered_initial_dir(self.master_app.options),
-                defaultextension=".xlsx",
-                filetypes=[("Excel workbook", "*.xlsx"), ("All Files", "*.*")],
-            )
-        finally:
-            try:
-                self.attributes("-topmost", False)
-            except Exception:
-                pass
-        return fn
+        return filedialog.asksaveasfilename(
+            parent=self,
+            title="Save MultiFit Results",
+            initialdir=remembered_initial_dir(self.master_app.options),
+            defaultextension=".xlsx",
+            filetypes=[("Excel workbook", "*.xlsx"), ("All Files", "*.*")],
+        )
 
     def _pump_ui(self):
         for widget in (self.master_app, self):
@@ -7028,6 +7086,7 @@ class MultiGaussianFitWindow(tk.Toplevel):
                         row.get("status", "Gaussian OK"),
                     ),
                 )
+            minimize_to_main(self, self.master_app)
         elif message:
             _showerror(self, "Fit Gaussian", message)
 
@@ -8529,8 +8588,6 @@ class SahaBoltzmannWindow(tk.Toplevel):
         super().__init__(master)
         self.master_app = master
         self.title("Saha-Boltzmann")
-        self.geometry("1050x700")
-        self.minsize(880, 560)
         self.saha_groups = {}
         self.saha_display_groups = {}
         self.saha_fits = {}
@@ -8588,6 +8645,13 @@ class SahaBoltzmannWindow(tk.Toplevel):
             self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=6)
             self.canvas.mpl_connect("button_press_event", self.on_plot_click)
         self.plot_points = []
+        # Size from the packed header's requested width so both right-hand
+        # diagnostics buttons remain fully visible in Classic and Modern Tk
+        # themes, including when display scaling changes their requested size.
+        self.update_idletasks()
+        header_width = top.winfo_reqwidth() + 12
+        self.minsize(max(1180, header_width), 560)
+        self.geometry(f"{max(1260, header_width)}x700")
         self.after(100, self.compute)
 
     def compute(self):
@@ -19441,6 +19505,7 @@ class RetroFitManagerWindow(tk.Toplevel):
             "area = A*sigma*sqrt(pi)"
         )
         self.master_app.status(self.msg_var.get())
+        minimize_to_main(self, self.master_app)
 
     def run_fit(self):
         if not self.master_app.spectra:
@@ -19471,6 +19536,7 @@ class RetroFitManagerWindow(tk.Toplevel):
         def _manual_done(ok, _fit_lines, _message, stopped=False, fit_result=None):
             if ok:
                 self.progress["value"] = self._manual_visible_progress()
+                minimize_to_main(self, self.master_app)
 
         self._start_visible_fit_async(
             "Manual Fit",
@@ -19588,6 +19654,7 @@ class RetroFitManagerWindow(tk.Toplevel):
         ok, _fit_lines = self._fit_current_visible_window("Single Fit")
         if ok:
             self.progress["value"] = 100
+            minimize_to_main(self, self.master_app)
 
     def _manual_visible_progress(self):
         sorted_rows = self._get_template_rows_sorted_by_wavelength()
@@ -19621,6 +19688,7 @@ class RetroFitManagerWindow(tk.Toplevel):
             return
         self.manual_fit_stop = False
         self.fit_stop_requested = False
+        had_fit_failure = False
         self.msg_var.set("Starting Automatic Fit....")
         if not self.manual_fit_lines:
             group, indices = self._build_manual_fit_group_from_anchor(sorted_rows, 0, "next")
@@ -19632,6 +19700,7 @@ class RetroFitManagerWindow(tk.Toplevel):
             self._show_group_region(group, preserve_user_values=True)
 
         def _auto_done(ok, fit_lines, _message, stopped=False, fit_result=None):
+            nonlocal had_fit_failure
             if stopped or self.manual_fit_stop or self.fit_stop_requested:
                 self.msg_var.set("Automatic Fit stopped")
                 self.master_app.status("Automatic Fit stopped")
@@ -19655,10 +19724,12 @@ class RetroFitManagerWindow(tk.Toplevel):
                 current_lines = fit_lines or self._visible_template_lines()
                 self._mark_fit_error(current_lines)
                 self.msg_var.set(f"Automatic Fit: ERROR marked for {len(current_lines)} line(s)")
+                had_fit_failure = True
             elif not ok:
                 current_lines = fit_lines or self._visible_template_lines()
                 self._mark_fit_error(current_lines)
                 self.msg_var.set(f"Automatic Fit: ERROR marked for {len(current_lines)} line(s)")
+                had_fit_failure = True
             self._auto_maxfev_retry_count = 0
             self.progress["value"] = self._manual_visible_progress()
             if not self._move_manual_region("next", preserve_user_values=True):
@@ -19672,6 +19743,8 @@ class RetroFitManagerWindow(tk.Toplevel):
                     self.master_app.canvas.draw_idle()
                     self.master_app._update_xscroll()
                 _showinfo(self, "Automatic Fit", "Automatic Fit completed.")
+                if not had_fit_failure:
+                    minimize_to_main(self, self.master_app)
                 return
             self.after(0, lambda: self._start_visible_fit_async(
                 "Automatic Fit",
@@ -19862,9 +19935,10 @@ class MainWindow(tk.Tk):
             self.analytical_line_library_path = (
                 app_base_dir() / ANALYTICAL_LINE_LIBRARY_FILENAME
             )
-        self.template_lines: list[TemplateLine] = _clone_template_lines(
-            self.analytical_line_library
-        )
+        # Keep the persistent analytical library available for explicit use,
+        # but begin each fresh application launch without an active template.
+        # Opening a saved session still restores its own template via apply_state.
+        self.template_lines: list[TemplateLine] = []
         self.atomic_lines: list[AtomicLine]=[]
         self.element_markers: list[AtomicLine]=[]
         self.trace_markers: list[AtomicLine]=[]
@@ -22164,6 +22238,23 @@ def show_single_fit_manager(self):
 def show_auto_fit_manager(self):
     return self._show_fit_manager("auto_fit_window", automatic=True, single=False)
 
+def minimize_to_main(window, main_window):
+    """Minimize a completed tool window and focus the main spectrum window."""
+    try:
+        if window is not None and window.winfo_exists():
+            window.iconify()
+    except Exception:
+        return False
+    try:
+        if main_window is not None and main_window.winfo_exists():
+            if str(main_window.state()) == "iconic":
+                main_window.deiconify()
+            main_window.lift()
+            main_window.focus_force()
+    except Exception:
+        pass
+    return True
+
 def bring_window_to_front(win, parent=None):
     try:
         if win is None or not win.winfo_exists():
@@ -23605,20 +23696,9 @@ def _template_file_dialog(owner, dialog_func, **kwargs):
         restore_lift_focus(owner, parent)
     except Exception:
         pass
-    topmost_enabled = False
-    try:
-        owner.attributes("-topmost", True)
-        topmost_enabled = True
-    except Exception:
-        pass
     try:
         return dialog_func(**kwargs)
     finally:
-        if topmost_enabled:
-            try:
-                owner.attributes("-topmost", False)
-            except Exception:
-                pass
         try:
             restore_lift_focus(owner, parent)
         except Exception:

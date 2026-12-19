@@ -15,7 +15,7 @@ The software has been developed to provide researchers, students, and laboratory
 
 pyLIBS is under active development.
 
-Current application version: **1.4.0**.
+Current application version: **1.4.1**.
 
 The current public release already includes the core functionality required for:
 
@@ -220,7 +220,7 @@ A comprehensive user manual is under preparation and will be expanded in future 
 
 If you use pyLIBS in scientific work, please cite the software using its Zenodo DOI:
 
-**https://doi.org/10.5281/zenodo.21342458**
+**https://doi.org/10.5281/zenodo.21342457**
 
 The DOI always resolves to the latest public release of pyLIBS.
 

@@ -193,20 +193,107 @@ def _fallback(mode: str, kwargs: dict[str, Any], *, multiple: bool = False) -> A
     return _tk_filedialog.askopenfilename(**kwargs)
 
 
+def _dialog_parent(kwargs: dict[str, Any]) -> tuple[Any, Any]:
+    """Resolve and activate the actual owner without stacking above its chooser."""
+    parent = kwargs.get("parent")
+    root = tk._default_root
+    if parent is None and root is not None:
+        try:
+            focused = root.focus_get()
+            if focused is not None:
+                parent = focused.winfo_toplevel()
+        except Exception:
+            pass
+    parent = parent or root
+    if parent is None:
+        return None, None
+    try:
+        parent = parent.winfo_toplevel()
+    except Exception:
+        pass
+    previous_topmost = None
+    try:
+        parent.update_idletasks()
+    except Exception:
+        pass
+    try:
+        if str(parent.state()) == "iconic":
+            parent.deiconify()
+    except Exception:
+        pass
+    try:
+        parent.lift()
+    except Exception:
+        pass
+    try:
+        parent.focus_force()
+    except Exception:
+        try:
+            parent.focus_set()
+        except Exception:
+            pass
+    # A topmost owner can cover its own transient file chooser. Temporarily
+    # lower only owners that were already topmost; never elevate the app.
+    try:
+        previous_topmost = parent.attributes("-topmost")
+        is_topmost = str(previous_topmost).strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        if is_topmost:
+            parent.attributes("-topmost", False)
+            parent.update_idletasks()
+    except Exception:
+        previous_topmost = None
+    try:
+        parent.update_idletasks()
+    except Exception:
+        pass
+    return parent, previous_topmost
+
+
+def _restore_dialog_parent(parent: Any, previous_topmost: Any) -> None:
+    if parent is None:
+        return
+    was_topmost = str(previous_topmost).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if was_topmost:
+        try:
+            parent.attributes("-topmost", True)
+        except Exception:
+            pass
+    try:
+        parent.lift()
+        parent.focus_force()
+    except Exception:
+        pass
+
+
 class FileDialogRouter:
     """Drop-in subset of tkinter.filedialog with a GTK backend on Linux."""
 
+    @staticmethod
+    def _show(mode: str, kwargs: dict[str, Any], *, multiple: bool = False) -> Any:
+        dialog_kwargs = dict(kwargs)
+        parent, previous_topmost = _dialog_parent(dialog_kwargs)
+        if parent is not None:
+            dialog_kwargs["parent"] = parent
+        try:
+            return _gtk_file_dialog(mode, dialog_kwargs, multiple=multiple)
+        finally:
+            _restore_dialog_parent(parent, previous_topmost)
+
     def askopenfilename(self, **kwargs: Any) -> str:
-        return _gtk_file_dialog("open", kwargs)
+        return self._show("open", kwargs)
 
     def askopenfilenames(self, **kwargs: Any) -> tuple[str, ...]:
-        return _gtk_file_dialog("open", kwargs, multiple=True)
+        return self._show("open", kwargs, multiple=True)
 
     def asksaveasfilename(self, **kwargs: Any) -> str:
-        return _gtk_file_dialog("save", kwargs)
+        return self._show("save", kwargs)
 
     def askdirectory(self, **kwargs: Any) -> str:
-        return _gtk_file_dialog("directory", kwargs)
+        return self._show("directory", kwargs)
 
 
 filedialog = FileDialogRouter()

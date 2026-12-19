@@ -2,6 +2,18 @@
 
 ------------------------------------------------------------
 
+## 1.4.1 — 2026-12-19
+
+### Bug fixes
+
+- Corrected Main Database trace search filtering, ranking, visible-range handling and per-ion line limits.
+- Started with no active template while preserving explicit template loading and session restoration.
+- Improved file chooser ownership and focus across GTK and Tk dialogs.
+- Refreshed the spectrum plot before minimizing Search and Fit windows after successful operations.
+- Adjusted Saha-Boltzmann window sizing so both diagnostics buttons remain visible.
+
+------------------------------------------------------------
+
 ## 1.4.0 — 2026-11-16
 
 ### What's New

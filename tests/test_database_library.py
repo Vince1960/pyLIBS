@@ -4,7 +4,12 @@ import unittest
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
-from pyLIBS import MainWindow
+from pyLIBS import (
+    MainWindow,
+    _limit_trace_results,
+    _refresh_main_spectrum_plot,
+    _visible_database_search_intervals,
+)
 from pylibs.core.models import AtomicLine, TemplateLine
 from pylibs.db.libs_database import LibsDatabase
 
@@ -13,6 +18,63 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatabaseLibraryTests(unittest.TestCase):
+    def test_trace_search_limit_caps_ranked_results(self):
+        ranked_lines = [
+            AtomicLine(float(index), "Pb", 1 if index % 2 else 2, inte=21 - index)
+            for index in range(1, 41)
+        ]
+        matches = {id(line): {"wavelength": line.wavelen} for line in ranked_lines}
+
+        for limit in (1, 5, 10, 20):
+            with self.subTest(limit=limit):
+                neutral, neutral_matches = _limit_trace_results(
+                    ranked_lines, matches, limit, ions=[1]
+                )
+                singly_ionized, _ = _limit_trace_results(
+                    ranked_lines, matches, limit, ions=[2]
+                )
+                both, both_matches = _limit_trace_results(
+                    ranked_lines, matches, limit, ions=[1, 2]
+                )
+                self.assertEqual(len(neutral), limit)
+                self.assertEqual({line.ion for line in neutral}, {1})
+                self.assertEqual(len(singly_ionized), limit)
+                self.assertEqual({line.ion for line in singly_ionized}, {2})
+                self.assertEqual(len(both), limit * 2)
+                self.assertEqual(
+                    {ion: sum(line.ion == ion for line in both) for ion in (1, 2)},
+                    {1: limit, 2: limit},
+                )
+                self.assertEqual(
+                    set(neutral_matches), {id(line) for line in neutral}
+                )
+                self.assertEqual(set(both_matches), {id(line) for line in both})
+
+    def test_database_trace_intervals_follow_visible_zoom(self):
+        self.assertEqual(
+            _visible_database_search_intervals(
+                (350.0, 400.0), [(300.0, 375.0), (390.0, 450.0)]
+            ),
+            [(350.0, 375.0), (390.0, 400.0)],
+        )
+
+    def test_trace_plot_refresh_is_synchronous_before_window_return(self):
+        events = []
+
+        class Canvas:
+            def draw(self):
+                events.append("draw")
+
+        class App:
+            ax = object()
+            canvas = Canvas()
+
+            def update_idletasks(self):
+                events.append("idle")
+
+        self.assertTrue(_refresh_main_spectrum_plot(App()))
+        self.assertEqual(events, ["draw", "idle"])
+
     def test_historical_library_remains_available(self):
         database = LibsDatabase(str(ROOT / "LIBS.db")).connect()
         try:
